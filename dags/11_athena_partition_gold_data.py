@@ -1,171 +1,306 @@
-# Silver -> Gold (운영형/ 데이터는 파티션 단위로 insert 처리됨(일간 집계 데이터), 기존 데이터 삭제 x, 테이블 삭제 x)
+"""
+목표
+- Silver 데이터를 집계하여 Gold 데이터 생성
+- 날짜별 Partition 구성
+- 기존 Gold 테이블 유지
+- 동일 날짜 재처리 시 해당 Partition만 교체
+- 다른 날짜의 데이터 유지
+"""
 
 # 1. 모듈 가져오기
+from airflow.sdk import dag, Param
+
+from airflow.providers.amazon.aws.operators.athena import (
+    AthenaOperator,
+)
+
+from airflow.providers.amazon.aws.operators.s3 import (
+    S3DeleteObjectsOperator,
+)
+
 from datetime import timedelta
 import pendulum
-from airflow import DAG
-from airflow.providers.amazon.aws.operators.athena import AthenaOperator
-# 하루에 여러번 수행시 -> 재실행 -> 기존 데이터가 대체되는 방식 필요
-from airflow.providers.amazon.aws.operators.s3 import S3DeleteObjectsOperator
 
-# 2. 환경변수
-AWS_CONN_ID         = "aws_default"
-# 버킷
-BUCKET_NAME         = "de-ai-25-loggen-s3-bk-827913617635"
-# 디비명
-DATABASE_NAME       = "de_ai_25_loggen_silver_glue_db"
-# 테이블명
-SILVER_TABLE_NAME   = "silver_logs_tbl"
 
-# 1회성 테이블(24시간 유지 -> 다음번 batch 작업시 삭제, 신규 생성 테이블), 운영 사용 테이블 겹치면 x
-GOLD_TABLE_NAME     = "gold_daily_report_tbl"
+# 2. 전역변수 및 환경설정
+KST = pendulum.timezone("Asia/Seoul")
 
-# Athena SQL 실행 결과 저장 => [v]직접 지정 or 작업 그룹 지정 => 저장되는 위치가 결정  
-QUERY_RESULT_S3     = f"s3://{BUCKET_NAME}/athena/dags/"
+AWS_CONN_ID = "aws_default"
 
-# 실제 데이터 저장위치 => parquet 저장
-GOLD_PREFIX         = "gold/daily_report/"
-GOLD_LOCATION       = f"s3://{BUCKET_NAME}/{GOLD_PREFIX}"
+# S3 버킷
+BUCKET_NAME = "de-ai-25-loggen-s3-bk-827913617635"
 
-# 처리대상 날짜, 시간등 세팅 (yyyy:MM:dd hh:mm:ss) -> 추후 실제 작동시에는 주석 내용 반영
-TARGET_DATE  = "2026-08-26" # "{{ dag_run.conf.get('target_date', ds) }}"
-TARGET_YEAR  = "2026" #"{{ dag_run.conf.get('target_date', ds)[0:4] }}"
-TARGET_MONTH = "08"   #"{{ dag_run.conf.get('target_date', ds)[5:7] }}"
-TARGET_DAY   = "26"   #"{{ dag_run.conf.get('target_date', ds)[8:10] }}"
+# Glue Database
+DATABASE_NAME = "de_ai_25_loggen_silver_glue_db"
 
-# 매일 1개의 데이터셋 구성 => 파티션 사용 권장
-# s3://버킷/gold/daily_report//year=2026/month=08/day=26/
-# s3://버킷/gold/daily_report/year=2026/month=08/day=26/
-GOLD_PARTITION_PREFIX = f"{GOLD_PREFIX}year={TARGET_YEAR}/month={TARGET_MONTH}/day={TARGET_DAY}/"
+# 원본 Silver 테이블
+SILVER_TABLE_NAME = "silver_logs_tbl"
 
-# 3. DAG 정의
-with DAG(  
-  dag_id      = "11_athena_partition_gold_data",
-  description = "Silver -> Partition 단위 Gold, parquet 생성",
-  default_args= {
-    "owner"           : "aic-de1-admin",    
-    "retries"         : 1,
-    "retry_delay"     : timedelta(minutes=1)
-  },
-  schedule_interval = "0 5 * * *", # 00시 05분 00초에 참고용
-  start_date  = pendulum.datetime( 2026,6,29, tz=pendulum.timezone("Asia/Seoul") ),
-  catchup     = False,
-  tags        = ['aws', 'athena', 'partition']
-) as dag: 
+# Gold 테이블
+GOLD_TABLE_NAME = "gold_daily_report_tbl"
 
-    # 4. task 정의 (오퍼레이터 사용)
-    # 4-1. Gold 테이블 생성 (최초 실행시 1회 생성 -> 이후 테이블 유지)
-    #      실습 : gold_daily_report_tbl, 컬럼 (desc gold_daily_report_ctas_tbl; <- 내용으로 배치)
+# Athena SQL 실행 결과 저장 위치
+QUERY_RESULT_S3 = f"s3://{BUCKET_NAME}/athena/dags/"
+
+# Gold 데이터 저장 위치
+GOLD_PREFIX = "gold/daily_report/"
+
+GOLD_LOCATION = f"s3://{BUCKET_NAME}/{GOLD_PREFIX}"
+
+
+# 3. 처리 대상 날짜 설정
+TARGET_DATE = "{{ params.target_date }}"
+
+TARGET_YEAR = "{{ params.target_date[:4] }}"
+
+TARGET_MONTH = "{{ params.target_date[5:7] }}"
+
+TARGET_DAY = "{{ params.target_date[8:10] }}"
+
+
+# 삭제 및 재생성할 Partition의 S3 경로
+# gold/daily_report/year=2026/month=08/day=26/
+GOLD_PARTITION_PREFIX = (
+    f"{GOLD_PREFIX}"
+    f"year={TARGET_YEAR}/"
+    f"month={TARGET_MONTH}/"
+    f"day={TARGET_DAY}/"
+)
+
+
+# 4. Task 공통 기본값
+default_args = {
+    "owner": "aic-de1-admin",
+    "retries": 1,
+    "retry_delay": timedelta(minutes=1),
+}
+
+
+# 5. DAG 정의
+@dag(
+    dag_id="11_athena_partition_gold_data",
+
+    description="Silver -> Partition 단위 Gold 데이터 생성",
+
+    default_args=default_args,
+
+    max_active_runs=1,
+
+    is_paused_upon_creation=True,
+
+    # 매일 오전 5시
+    schedule="0 5 * * *",
+
+    start_date=pendulum.datetime(
+        2026, 6, 29, tz=KST
+    ),
+
+    catchup=False,
+
+    tags=["aws", "athena", "partition"],
+
+    params={
+        "target_date": Param(
+            "2026-08-26",
+            type="string",
+            format="date",
+            pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        )
+    },
+)
+def athena_partition_gold_data():
+
+    # 6-1. Gold 테이블 생성
+    # 테이블이 존재하면 기존 테이블 유지
     t1_create_gold_table = AthenaOperator(
-        task_id = "create_gold_table",
-        # sql
-        query = f'''
-            CREATE EXTERNAL TABLE IF NOT EXISTS {GOLD_TABLE_NAME} (
-                report_date         	date,
-                domain              	string,
-                event_type          	string,
-                service_name        	string,
-                total_count         	bigint,
-                response_count      	bigint,
-                success_count       	bigint,
-                error_count         	bigint,
-                error_rate_pct      	double,
-                avg_latency_ms      	double,
-                min_latency_ms      	bigint,
-                p95_latency_ms      	bigint,
-                max_latency_ms      	bigint,
-                total_request_bytes 	bigint,
-                total_response_bytes	bigint   
+        task_id="create_gold_table",
+
+        query=f"""
+            CREATE EXTERNAL TABLE IF NOT EXISTS
+            {GOLD_TABLE_NAME} (
+
+                report_date             DATE,
+                domain                  STRING,
+                event_type              STRING,
+                service_name            STRING,
+
+                total_count             BIGINT,
+                response_count          BIGINT,
+                success_count           BIGINT,
+                error_count             BIGINT,
+
+                error_rate_pct          DOUBLE,
+
+                avg_latency_ms          DOUBLE,
+                min_latency_ms          BIGINT,
+                p95_latency_ms          BIGINT,
+                max_latency_ms          BIGINT,
+
+                total_request_bytes     BIGINT,
+                total_response_bytes    BIGINT
             )
-            partitioned by (
+
+            PARTITIONED BY (
                 year    STRING,
                 month   STRING,
                 day     STRING
             )
+
             STORED AS PARQUET
+
             LOCATION '{GOLD_LOCATION}'
-        ''',
-        # 접속 및 디비 정보
-        aws_conn_id = AWS_CONN_ID,
-        database    = DATABASE_NAME,
-        output_location = QUERY_RESULT_S3,
-        # 워크그룹의 저장 위치가 더 우선순위가 됨
-        # workgroup   = "de-ai-25-loggen-analysis"
+        """,
+
+        aws_conn_id=AWS_CONN_ID,
+
+        database=DATABASE_NAME,
+
+        output_location=QUERY_RESULT_S3,
     )
 
-
-    # 4-2. 동일날짜에 대해서 중복적 실행하는 컨셉이라면 -> 허용(1일 1회인데 허용), 하루에 여러번 수행 컨셉(누적)
+    # 6-2. 기존 Partition 메타데이터 삭제
+    # 대상 날짜의 Partition만 삭제
     t2_drop_partition = AthenaOperator(
-        task_id = "drop_partition",
-        query = f'''
+        task_id="drop_partition",
+
+        query=f"""
             ALTER TABLE {GOLD_TABLE_NAME}
-            DROP if exists Partition (
-              year  = '{TARGET_YEAR}',
-              month = '{TARGET_MONTH}',
-              day   = '{TARGET_DAY}'  
+
+            DROP IF EXISTS PARTITION (
+                year  = '{TARGET_YEAR}',
+                month = '{TARGET_MONTH}',
+                day   = '{TARGET_DAY}'
             )
-        ''',
-        aws_conn_id = AWS_CONN_ID,
-        database    = DATABASE_NAME,
-        output_location = QUERY_RESULT_S3,
-        # workgroup   = "de-ai-25-loggen-analysis"
-    )
-    
-    # 4-3. 누적 교체하는 관점 -> 데이터 삭제 처리 필요
-    t3_delete_gold_s3  = S3DeleteObjectsOperator(
-        task_id = "delete_gold_s3",
-        bucket  = BUCKET_NAME,
-        prefix  = GOLD_PARTITION_PREFIX,
-        aws_conn_id = AWS_CONN_ID
+        """,
+
+        aws_conn_id=AWS_CONN_ID,
+
+        database=DATABASE_NAME,
+
+        output_location=QUERY_RESULT_S3,
     )
 
-    # 4-4. 당일 전체 데이터에 대한(파티션 수행) 데이터 insert 처리
+    # 6-3. 기존 Partition의 실제 S3 데이터 삭제
+    t3_delete_gold_s3 = S3DeleteObjectsOperator(
+        task_id="delete_gold_s3",
+
+        bucket=BUCKET_NAME,
+
+        prefix=GOLD_PARTITION_PREFIX,
+
+        aws_conn_id=AWS_CONN_ID,
+    )
+
+    # 6-4. Silver 데이터 집계 및 Gold 데이터 적재
     t4_insert_gold_table = AthenaOperator(
-        task_id = "insert_gold_table",
-        # 데이터 조회하여 insert 할때 파티션정보를 같이 추가하여, 해당 결과셋을 parquet로 만들어서 어떤 위치에 저장할지 지정
-        query = f'''
-            insert into {GOLD_TABLE_NAME}
-            select
+        task_id="insert_gold_table",
+
+        query=f"""
+            INSERT INTO {GOLD_TABLE_NAME}
+
+            SELECT
                 DATE('{TARGET_DATE}') AS report_date,
+
                 domain,
+
                 event_type,
-                COALESCE( service.name,'unknown' ) AS service_name,
+
+                COALESCE(
+                    service.name,
+                    'unknown'
+                ) AS service_name,
+
                 COUNT(*) AS total_count,
-                COUNT(response.status_code) AS response_count,
-                COUNT_IF( response.status_code >= 200 AND response.status_code < 400 ) AS success_count,
-                COUNT_IF( response.status_code >= 400 ) AS error_count,
+
+                COUNT(
+                    response.status_code
+                ) AS response_count,
+
+                COUNT_IF(
+                    response.status_code >= 200
+                    AND response.status_code < 400
+                ) AS success_count,
+
+                COUNT_IF(
+                    response.status_code >= 400
+                ) AS error_count,
+
                 CASE
-                    WHEN COUNT(response.status_code) = 0 THEN 0
-                    ELSE ROUND( 100.0 * COUNT_IF(response.status_code >= 400) / COUNT(response.status_code), 2 )
-                END
-                    AS error_rate_pct,
-                ROUND( AVG( CAST( response.latency_ms AS DOUBLE ) ), 2 ) AS avg_latency_ms,
-                MIN(response.latency_ms) AS min_latency_ms,
-                APPROX_PERCENTILE( response.latency_ms, 0.95 ) AS p95_latency_ms,
-                MAX(response.latency_ms) AS max_latency_ms,
-                COALESCE( SUM(request.request_bytes), 0 ) AS total_request_bytes,
-                COALESCE( SUM(response.response_bytes), 0 ) AS total_response_bytes,
-                
-                '{TARGET_YEAR}' as year,
-                '{TARGET_MONTH}' as month,
-                '{TARGET_DAY}' as day
-            from {SILVER_TABLE_NAME}
-            where 
-                year='{TARGET_YEAR}' and
-                month='{TARGET_MONTH}' and
-                day='{TARGET_DAY}'
-            group by
+                    WHEN COUNT(response.status_code) = 0
+                        THEN 0
+                    ELSE ROUND(
+                        100.0
+                        * COUNT_IF(response.status_code >= 400)
+                        / COUNT(response.status_code),
+                        2
+                    )
+                END AS error_rate_pct,
+
+                ROUND(
+                    AVG(
+                        CAST(response.latency_ms AS DOUBLE)
+                    ),
+                    2
+                ) AS avg_latency_ms,
+
+                MIN(
+                    response.latency_ms
+                ) AS min_latency_ms,
+
+                APPROX_PERCENTILE(
+                    response.latency_ms,
+                    0.95
+                ) AS p95_latency_ms,
+
+                MAX(
+                    response.latency_ms
+                ) AS max_latency_ms,
+
+                COALESCE(
+                    SUM(request.request_bytes),
+                    0
+                ) AS total_request_bytes,
+
+                COALESCE(
+                    SUM(response.response_bytes),
+                    0
+                ) AS total_response_bytes,
+
+                -- Partition 컬럼은 마지막에 배치
+                '{TARGET_YEAR}' AS year,
+
+                '{TARGET_MONTH}' AS month,
+
+                '{TARGET_DAY}' AS day
+
+            FROM {SILVER_TABLE_NAME}
+
+            WHERE
+                year = '{TARGET_YEAR}'
+                AND month = '{TARGET_MONTH}'
+                AND day = '{TARGET_DAY}'
+
+            GROUP BY
                 domain,
                 event_type,
                 service.name
-        ''',
-        aws_conn_id = AWS_CONN_ID,
-        database    = DATABASE_NAME,
-        output_location = QUERY_RESULT_S3,
-        # 워크그룹의 저장 위치가 더 우선순위가 됨
-        # workgroup   = "de-ai-25-loggen-analysis"
+        """,
+
+        aws_conn_id=AWS_CONN_ID,
+
+        database=DATABASE_NAME,
+
+        output_location=QUERY_RESULT_S3,
+    )
+
+    # 7. 의존성 정의
+    (
+        t1_create_gold_table
+        >> t2_drop_partition
+        >> t3_delete_gold_s3
+        >> t4_insert_gold_table
     )
 
 
-    # 5. 의존성 구성 (수행 순서 >> )
-    t1_create_gold_table >> t2_drop_partition >> t3_delete_gold_s3 >> t4_insert_gold_table
+# 8. DAG 객체 생성
+athena_partition_gold_data_dag = athena_partition_gold_data()

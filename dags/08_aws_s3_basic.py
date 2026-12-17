@@ -1,80 +1,130 @@
-'''
-- airflow aws를 엑세스 -> 오퍼레이터등 도구 제공 -> 패키지 설치
-- docker-compose.yaml
-  - apache-airflow-providers-amazon 추가
-  - _PIP_ADDITIONAL_REQUIREMENTS: ...viders-mysql apache-airflow-providers-amazon
+"""
+목표
+- 로컬 PC에 존재하는 파일을 AWS S3에 업로드
+- S3Hook을 이용하여 업로드 결과 확인
 
-- docker compose down
-- docker compose up -d
+필요 패키지
+- apache-airflow-providers-amazon
 
-- 로컬 설치 : pip install apache-airflow-providers-amazon
-- 원격 PC에서 AWS S3의 특정 버킷(보인 소유의)에 간단하게 데이터 업로드 테스트 DAG
-'''
+사전 준비
+- Airflow Connection에 aws_default 등록
+- dags/data/costs.csv 파일 준비
+"""
+
 # 1. 모듈 가져오기
-from airflow.providers.amazon.aws.transfers.local_to_s3 import LocalFilesystemToS3Operator
+from airflow.sdk import dag
+
+from airflow.providers.amazon.aws.transfers.local_to_s3 import (
+    LocalFilesystemToS3Operator,
+)
+
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
-from airflow import DAG
-from airflow.operators.python import PythonOperator
-from airflow.operators.bash import BashOperator
-from datetime import datetime, timedelta
+
+from airflow.providers.standard.operators.python import PythonOperator
+
+from datetime import timedelta
 import logging
 import pendulum
 
-# 2. 환경변수(전역변수) -> .env, airflow 환경변수
-BUCKET_NAME      = "de-ai-25-infra-s3-bk-827913617635"
-UPLOAD_FILE_NAME = "costs.csv" # 각자 다를수 있음
-LOCAL_PATH       = f"/opt/airflow/dags/data/{UPLOAD_FILE_NAME}" # 컨테이너에서 업로드 경로
 
-# 4-1. 콜백함수
+# 2. 전역변수 및 환경설정
+KST = pendulum.timezone("Asia/Seoul")
+
+AWS_CONN_ID = "aws_default"
+
+BUCKET_NAME = "de-ai-25-infra-s3-bk-827913617635"
+
+UPLOAD_FILE_NAME = "costs.csv"
+
+LOCAL_PATH = f"/opt/airflow/dags/data/{UPLOAD_FILE_NAME}"
+
+
+# 3. 콜백 함수 정의
 def _check_s3(**kwargs):
-  # S3Hook을 이용하여 실제 업로드 되엇는지 체킹
-  # 1. 훅 생성
-  hook = S3Hook(aws_conn_id="aws_default")
-  # 2. 훅을 이용 키 체크 -> 모든키 조회 (임시 방편)
-  keys = hook.list_keys(bucket_name=BUCKET_NAME)
-  # 3. 키 체크
-  if not keys:
-      raise ValueError("버킷내 키 없다. 업로드 실패") # 1회성(데이터 업로드된 이후 x)
-  # 4. 체킹
-  #for key in keys:
-  #    logging.info(f"키 : {key}")
-  if UPLOAD_FILE_NAME in keys:
-     logging.info(f"{UPLOAD_FILE_NAME} 파일 s3에 업로드 확인 완료")
 
-  pass
+    # 3-1. S3 Hook 객체 생성
+    hook = S3Hook(
+        aws_conn_id=AWS_CONN_ID
+    )
 
-# 3. DAG 정의
-with DAG(  
-  dag_id      = "08_aws_s3_basic",
-  description = "s3 단순 업로드",
-  default_args= {
-    "owner"           : "aic-de1-admin",    
-    "retries"         : 1,
-    "retry_delay"     : timedelta(minutes=1)
-  },
-  schedule_interval = "@daily", # 00시 01분 00초에 참고용
-  start_date  = pendulum.datetime( 2026,6,29, tz=pendulum.timezone("Asia/Seoul") ),
-  catchup     = False,
-  tags        = ['aws', 's3']
-) as dag:  
-  
-  # 4. task 
-  # 업로드 (put)
-  task_upload_to_s3 = LocalFilesystemToS3Operator(
-    task_id   = "upload_to_s3",
-    filename  = LOCAL_PATH,        # 실제 로컬 pc에 존재하는 파일의 풀경로
-    dest_key  = UPLOAD_FILE_NAME,  # s3 버킷 내에서 객체간 구분하는 키 -> 파일명 대체
-    dest_bucket = BUCKET_NAME,     # 버킷명
-    aws_conn_id = "aws_default",   # aws 접속 정보
-    replace   = True               # 키가 동일하면 (동일 파일명이면) -> 대체
-  )
-  # 체크 (조회, get, list)
-  task_check_s3 = PythonOperator(
-    task_id   = "check_s3",
-    python_callable = _check_s3
-  )
+    # 3-2. 특정 버킷에 해당 Key가 존재하는지 확인
+    result = hook.check_for_key(
+        key=UPLOAD_FILE_NAME,
+        bucket_name=BUCKET_NAME,
+    )
 
-  # 5. 의존성
-  task_upload_to_s3 >> task_check_s3
+    # 3-3. 업로드 실패 처리
+    if not result:
+        raise FileNotFoundError(
+            f"{UPLOAD_FILE_NAME} 파일 업로드 실패"
+        )
+
+    # 3-4. 업로드 성공 처리
+    logging.info(
+        f"{UPLOAD_FILE_NAME} 파일 S3 업로드 확인 완료"
+    )
 
 
+# 4. Task 공통 기본값
+default_args = {
+    "owner": "aic-de1-admin",
+    "retries": 1,
+    "retry_delay": timedelta(minutes=1),
+}
+
+
+# 5. DAG 정의
+@dag(
+    dag_id="08_aws_s3_basic",
+    description="S3 단순 업로드",
+    default_args=default_args,
+
+    # 동시에 실행할 수 있는 DAG Run 수
+    max_active_runs=1,
+
+    # 최초 등록 시 일시 정지
+    is_paused_upon_creation=True,
+
+    schedule="@daily",
+
+    start_date=pendulum.datetime(
+        2026, 6, 29, tz=KST
+    ),
+
+    catchup=False,
+    tags=["aws", "s3"],
+)
+def aws_s3_basic():
+
+    # 6-1. 로컬 파일을 S3에 업로드
+    task_upload_to_s3 = LocalFilesystemToS3Operator(
+        task_id="upload_to_s3",
+
+        # Airflow 컨테이너 내부 파일 경로
+        filename=LOCAL_PATH,
+
+        # S3에 저장할 객체의 Key
+        dest_key=UPLOAD_FILE_NAME,
+
+        # 대상 버킷
+        dest_bucket=BUCKET_NAME,
+
+        # AWS 접속 정보
+        aws_conn_id=AWS_CONN_ID,
+
+        # 동일한 Key가 존재하면 덮어쓰기
+        replace=True,
+    )
+
+    # 6-2. 업로드 결과 확인
+    task_check_s3 = PythonOperator(
+        task_id="check_s3",
+        python_callable=_check_s3,
+    )
+
+    # 7. 의존성 정의
+    task_upload_to_s3 >> task_check_s3
+
+
+# 8. DAG 객체 생성
+aws_s3_basic_dag = aws_s3_basic()
