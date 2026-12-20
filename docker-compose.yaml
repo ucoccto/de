@@ -15,21 +15,69 @@ services:
     environment:
       AIRFLOW_HOME: /opt/airflow
 
-      # 기본 예제 DAG 비활성화
+      # 기본 예제 DAG 비활성화 및 신규 일반 DAG의 일시정지 상태 유지
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
 
-      # 기본 시간대 설정
+      # 기본 시간대 및 내부 메타데이터 저장소
       AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Seoul
-
-      # 내부 메타데이터 저장용 SQLite
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
 
-    volumes:
-      # 메타데이터, 로그, 로그인 정보 유지
-      - airflow-data:/opt/airflow
+      # 05~07 실습용 MySQL Connection (Compose의 mysql 서비스와 동일)
+      AIRFLOW_CONN_MYSQL_DEFAULT: >-
+        {"conn_type":"mysql","host":"mysql","port":3306,"schema":"my_datawarehouse","login":"guest","password":"guest"}
 
+      # 06: DAG 간 JSON/CSV 공유 경로, 07: FastAPI 주소
+      COURSE_DATA_DIR: /opt/airflow/data
+      COURSE_API_URL: http://ai-api-server:8000/predict
+
+    volumes:
+      # 메타데이터, 로그, 로그인 정보, 06 공유 파일 유지
+      - airflow-data:/opt/airflow
       # DAG 공유
       - ./dags:/opt/airflow/dags:ro
 
+    depends_on:
+      mysql:
+        condition: service_healthy
+      ai-api-server:
+        condition: service_healthy
+
+  # 업무 데이터 저장용 MySQL (로컬 수업 전용 계정)
+  mysql:
+    image: mysql:8.0
+    container_name: airflow-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: my_datawarehouse
+      MYSQL_USER: guest
+      MYSQL_PASSWORD: guest
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-db-volume:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --protocol=TCP -h 127.0.0.1 -u \"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" -e 'SELECT 1' > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # 합성 고객용 모의 평가 API 서버
+  ai-api-server:
+    build: ./api_server
+    container_name: airflow-ai-api-sevrer
+    ports:
+      - "8000:8000"
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
 volumes:
   airflow-data:
+  mysql-db-volume:

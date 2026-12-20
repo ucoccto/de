@@ -69,6 +69,8 @@ def multi_dag_1_extract():
         reset_dag_run=False,  # 같은 Run ID의 기존 자식 DAG Run을 자동 초기화하거나 재실행하지 않는다.
         # 지정된 자식 DAG Run이 이미 존재할 경우 중복 생성 대신 Trigger Task를 skipped 처리하도록 한다.
         skip_when_already_exists=True,
+        logical_date=None,  # 후속 DAG는 부모 Run ID와 파일 경로로 연결하며 별도의 논리 날짜를 강제하지 않는다.
+        fail_when_dag_is_paused=True,  # 대상 DAG의 pause 상태를 성공으로 숨기지 않고 오류로 확인한다.
         wait_for_completion=False,  # 자식 DAG Run 생성 후 그 종료까지 대기하지 않는다. 부모 성공은 자식 DAG 성공을 보장하지 않는다.
     )
 

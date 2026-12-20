@@ -5,6 +5,7 @@
 # 목표: 상위 DAG가 전달한 DAG Run conf의 JSON 경로를 읽어 CSV로 변환하고 다음 DAG를 호출한다.
 # 핵심: PythonOperator의 Context/명시적 XCom과 TriggerDagRunOperator를 연결한다.
 # 실행 흐름: transform → trigger_load → Load DAG
+# 기존에 등록된 DAG는 UI에서 pause를 해제해야 한다.
 # 확인 포인트: schedule=None이므로 이전 DAG로부터 전달된 json_path가 필요하다. sensor.csv를 확인한다.
 # 공통 원칙: DAG 파싱은 그래프를 구성하고, Task 런타임은 실제 업무를 실행한다.
 # 비교 학습: 동일 주제의 _taskflow 버전과 4~5번 코드를 비교한다.
@@ -42,6 +43,7 @@ default_args = {
     # DAG 목적을 UI에서 파악할 수 있도록 설명 문자열을 설정한다.
     description="Transform 전용 DAG: JSON → CSV → Load 호출 (Operator)",
     default_args=default_args,  # 앞서 선언한 공통 인자를 DAG 내부 Task들에 적용한다.
+    is_paused_upon_creation=False,  # 새 Transform/Load DAG는 활성 상태로 등록한다. 기존 DB의 pause 상태는 UI/CLI에서 해제한다.
     schedule=None,  # 자동 스케줄을 만들지 않는다. 상위 DAG나 UI/CLI 등의 명시적 Trigger로 실행한다.
     # 시간대가 있는 스케줄 시작 기준점. Task가 반드시 이 시각에 실제 실행된다는 의미는 아니다.
     start_date=pendulum.datetime(2026, 6, 29, tz=KST),
@@ -71,6 +73,8 @@ def multi_dag_2_transform():
         reset_dag_run=False,  # 같은 Run ID의 기존 자식 DAG Run을 자동 초기화하거나 재실행하지 않는다.
         # 지정된 자식 DAG Run이 이미 존재할 경우 중복 생성 대신 Trigger Task를 skipped 처리하도록 한다.
         skip_when_already_exists=True,
+        logical_date=None,  # 후속 DAG는 부모 Run ID와 파일 경로로 연결하며 별도의 논리 날짜를 강제하지 않는다.
+        fail_when_dag_is_paused=True,  # 대상 DAG의 pause 상태를 성공으로 숨기지 않고 오류로 확인한다.
         wait_for_completion=False,  # 자식 DAG Run 생성 후 그 종료까지 대기하지 않는다. 부모 성공은 자식 DAG 성공을 보장하지 않는다.
     )
 

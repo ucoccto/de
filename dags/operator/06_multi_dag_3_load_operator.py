@@ -5,6 +5,7 @@
 # 목표: 상위 Transform DAG에서 받은 CSV 경로로 MySQL 적재를 완료하며, DAG 간 데이터 전달과 단일 Task 의존성을 구분한다.
 # 핵심: SQLExecuteQueryOperator로 테이블을 준비한 뒤 PythonOperator로 CSV 적재를 실행한다.
 # 실행 흐름: create_table → load
+# 기존에 등록된 DAG는 UI에서 pause를 해제해야 한다.
 # 확인 포인트: schedule=None; csv_path를 전달받아 sensor_readings에 적재하고 테이블을 조회한다.
 # 공통 원칙: DAG 파싱은 그래프를 구성하고, Task 런타임은 실제 업무를 실행한다.
 # 비교 학습: 동일 주제의 _taskflow 버전과 4~5번 코드를 비교한다.
@@ -40,6 +41,7 @@ default_args = {
     dag_id="06_multi_dag_3_load_operator",  # Airflow UI 및 실행 API에서 DAG를 식별하는 고유 ID. 비교용으로 스타일 접미사를 붙인다.
     description="Load 전용 DAG: CSV → MySQL (Operator)",  # DAG 목적을 UI에서 파악할 수 있도록 설명 문자열을 설정한다.
     default_args=default_args,  # 앞서 선언한 공통 인자를 DAG 내부 Task들에 적용한다.
+    is_paused_upon_creation=False,  # 새 Transform/Load DAG는 활성 상태로 등록한다. 기존 DB의 pause 상태는 UI/CLI에서 해제한다.
     schedule=None,  # 자동 스케줄을 만들지 않는다. 상위 DAG나 UI/CLI 등의 명시적 Trigger로 실행한다.
     # 시간대가 있는 스케줄 시작 기준점. Task가 반드시 이 시각에 실제 실행된다는 의미는 아니다.
     start_date=pendulum.datetime(2026, 6, 29, tz=KST),

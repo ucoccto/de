@@ -91,7 +91,7 @@ def load_rows(rows):
         VALUES (%s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE temperature_c=%s, temperature_f=%s
     """
-    # executemany에 전달할 6개 파라미터의 튜플 리스트를 생성한다.
+    # 각 execute 호출에 전달할 6개 파라미터의 튜플 리스트를 생성한다.
     values = [
         # 4개 INSERT 파라미터: 센서 ID, 시간, 섭씨, 화씨를 SQL 순서대로 준비한다.
         (r["sensor_id"], r["timestamp"], float(r["temperature_c"]), float(r["temperature_f"]),
@@ -106,7 +106,12 @@ def load_rows(rows):
         cursor = conn.cursor()  # SQL 문 실행에 사용할 DB-API Cursor를 만든다.
         # 이 블록에서 오류가 발생해도 정리 또는 예외 처리 코드가 실행될 수 있게 한다.
         try:
-            cursor.executemany(sql, values)  # 동일 SQL을 여러 파라미터 행에 적용한다. SQL과 데이터 값을 분리해 전달한다.
+            # MySQLdb의 executemany INSERT 최적화는 VALUES 밖의 placeholder를
+            # 행별로 바인딩하지 못할 수 있다. 이 예제는 UPDATE 절도 바인딩하므로
+            # 전체 SQL을 한 행씩 execute하여 파라미터 6개를 정확히 전달한다.
+            for value in values:
+                cursor.execute(sql, value)
+            # 모든 행이 성공한 경우 한 번만 commit한다.
             conn.commit()  # 현재 트랜잭션의 정상적인 변경사항을 DB에 확정한다.
         # DB 실행 또는 commit 중 예외가 발생하면 rollback 후 다시 오류로 보고한다.
         except Exception:

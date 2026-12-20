@@ -133,21 +133,21 @@ Load DAG
 MySQL 더미 데이터 생성 → MySQL 조회 → HTTP POST /predict → MySQL UPDATE
 ```
 
-원본의 신용평가 콜백과 실제 모델 API 스키마가 제공되지 않아, 본 실습에서는 합성 feature_value와 demo_score를 사용한 **통신 모의 예제**로 구현했다. 실제 고객 신용평가 또는 의사결정에는 사용하지 않는다.
+사용자가 제공한 api_server/main.py(FastAPI)의 요청·응답 스키마에 맞춰 합성 고객 데이터와 모의 점수로 실습한다. 실제 고객 신용평가 또는 의사결정에는 사용하지 않는다.
 
 API 요청 예:
 
 ```json
-{"users":[{"user_id":1001,"feature_value":15}]}
+[{"user_id":"demo-1001","income":10000,"loan_amt":5000}]
 ```
 
 API 응답 예:
 
 ```json
-{"predictions":[{"user_id":1001,"demo_score":15}]}
+[{"user_id":"demo-1001","credit_score":519,"grade":"C"}]
 ```
 
-실제 프로젝트의 API로 바꿀 때는 course_shared/api.py의 URL, 요청 구조, 검증, DB 스키마를 맞춘다. 민감정보는 XCom 및 로그에 저장하지 않는다.
+FastAPI 응답은 난수 기반이므로 값은 매번 달라질 수 있다. course_shared/api.py가 demo_credit_users 테이블을 자동 생성하고 credit_score 및 grade를 갱신한다. 민감정보는 XCom 및 로그에 저장하지 않는다.
 
 ## 4. 시간과 스케줄 개념
 
@@ -166,7 +166,7 @@ API 응답 예:
 2. 05~07에는 standard, common-sql, mysql Provider가 설치되어 있어야 한다.
 3. MySQL 연결 ID를 `mysql_default`로 등록한다. 새 실습 DB를 사용한다(기존 운영 테이블 사용 금지).
 4. 06은 COURSE_DATA_DIR를 올바른 공유 볼륨 경로로 지정한다.
-5. 07은 demo_api/server.py를 컨테이너로 실행하거나 기존 API에 맞게 공통 함수를 수정하고 COURSE_API_URL을 설정한다.
+5. 07은 api_server/main.py를 Compose의 ai-api-server 서비스로 실행한다. COURSE_API_URL은 http://ai-api-server:8000/predict를 사용한다. demo_api/server.py는 이전 버전 보관용이다.
 
 ## 6. 실행 환경 B — 제공된 Docker Compose 사용
 
@@ -175,20 +175,18 @@ API 응답 예:
 Windows PowerShell에서 프로젝트 루트로 이동한 후:
 
 ```powershell
-Copy-Item .env.example .env
-notepad .env
 docker compose config --quiet
 docker compose up -d --build
 docker compose logs -f airflow
 ```
 
-.env의 두 비밀번호를 서로 다른 영문/숫자 조합으로 변경한다. Compose에서 JSON 연결 문자열을 보간하므로 이 실습 설정에서는 따옴표/역슬래시 등은 사용하지 않는다. .env는 Git에 올리지 않는다. 8080 포트를 기존 Airflow가 사용하고 있다면 기존 컨테이너를 중단하거나 compose.yaml의 호스트 포트를 변경한다.
+제공된 docker-compose.yaml은 로컬 실습 전용이다. 계정은 guest/guest, 업무 DB는 my_datawarehouse이며 AIRFLOW_CONN_MYSQL_DEFAULT에 같은 연결 정보가 설정되어 있다. 실제 환경에서는 강한 비밀번호와 비밀 관리 방식을 사용한다. 기존 MySQL 볼륨의 계정 정보가 다르면 삭제하지 말고 Compose 환경변수와 Connection 설정을 실제 값에 맞춘다. 8080 또는 3306/8000 포트가 충돌하면 기존 컨테이너나 호스트 포트를 점검한다.
 
 - Airflow UI: http://localhost:8080 (호스트 루프백에만 공개)
 - standalone 로그 또는 Airflow Home의 Simple Auth Manager 비밀번호 파일에서 초기 로그인 정보를 확인한다.
-- MySQL은 Compose 내부의 mysql:3306, AI 모의 API는 ai-api-server:8000을 사용한다. 두 서비스는 호스트 포트를 공개하지 않는다.
-- 새 DAG는 기본 paused 상태로 등록되도록 구성했다. 일일 스케줄이 있는 DAG는 활성화 시 자동 스케줄도 실행될 수 있다. 처음에는 01~04 중 하나씩 비교한다.
-- 06을 테스트할 때는 대상 Transform/Load DAG가 paused 상태가 아닌지 확인한다.
+- MySQL은 Compose 내부의 mysql:3306, AI 모의 API는 ai-api-server:8000을 사용한다. 기존 수업 구성대로 호스트에 3306/8000 포트를 공개한다.
+- 새 일반 DAG는 기본 paused로 등록되며, 06-2/06-3은 is_paused_upon_creation=False로 새로 등록할 때 활성화한다. 기존 메타데이터에 저장된 pause 상태는 UI 또는 CLI로 해제해야 한다. 일일 스케줄이 있는 DAG는 활성화 시 자동 스케줄도 실행될 수 있다. 처음에는 01~04 중 하나씩 비교한다.
+- 06을 테스트할 때는 대상 Transform/Load DAG가 paused 상태가 아닌지 확인한다. fail_when_dag_is_paused=True로 설정해 정지된 대상은 Trigger Task 오류로 표시한다. 자세한 명령은 실행_가이드_06_07.md 참조.
 
 ### DAG import 확인
 
@@ -204,7 +202,7 @@ DAG 목록이 비어 있으면 시작 직후일 수 있으므로 DAG Processor�
 ### MySQL 데이터 확인
 
 ```powershell
-docker compose exec mysql mysql -u course -p airflow_course
+docker compose exec mysql mysql -u guest -p my_datawarehouse
 ```
 
 ```sql
@@ -212,8 +210,8 @@ SELECT sensor_id, timestamp, temperature_c, temperature_f
 FROM sensor_readings
 ORDER BY timestamp DESC, sensor_id;
 
-SELECT user_id, feature_value, demo_score
-FROM demo_users
+SELECT user_id, income, loan_amt, credit_score, grade
+FROM demo_credit_users
 ORDER BY user_id;
 ```
 
@@ -231,7 +229,7 @@ docker compose down
 - 01~04의 기존 명령, 스케줄, Task ID, 분기 구조를 유지했다.
 - 모든 예제의 numbered comment를 1~6으로 통일했다.
 - 복사 과정에서 두 스타일의 DAG ID가 충돌하지 않도록 접미사를 추가했다.
-- 05~07의 원본에는 _extract/_transform/_load 및 API 콜백의 구현이 없어 새로운 수업용 업무 로직을 제공했다. 실제 기존 데이터 소스·DB·외부 API와 동일하다고 볼 수는 없다.
+- 05~06은 합성 센서 데이터로 실습한다. 07은 제공된 FastAPI의 입출력 스키마와 호환되도록 합성 고객 DB 업무 함수를 구성했다.
 - MySQL 재시도 중 중복 데이터를 방지하기 위해 sensor_id/timestamp 유일 키와 upsert를 도입했다. 기존 동일 이름 테이블에 자동으로 유일 키를 추가하지 않으므로 반드시 새 실습 DB에서 실행한다.
 - 실습을 쉽게 반복할 수 있도록 05~07에서 공통 업무 함수를 분리하고, 초기 예제 01~04는 독립 파일로 유지했다.
 - DataFrame/대량 데이터를 XCom으로 전달하지 않고, 06에서 파일과 경로를 전달하는 방식을 사용했다.
@@ -242,11 +240,11 @@ docker compose down
 프로젝트 루트에서:
 
 ```powershell
-python -m compileall -q dags demo_api tests
+python -m compileall -q dags api_server tests
 python -m unittest discover -s tests -v
 ```
 
-제공 시점에 Python 문법 검사, 18개 DAG의 ID/Task ID/스케줄/트리거 대상 정적 검사, 7개 테스트(온도 변환, JSON/CSV 경로 격리, conf 처리, API 응답/오류 검증 등), Compose YAML 구문 검사 및 로컬 HTTP POST 요청/응답 스모크 테스트를 통과했다. 이 테스트는 Airflow SDK의 실제 DAG 파싱이나 Docker/MySQL 통합 실행을 대신하지 않는다. 해당 실행 환경은 제공 시점에 설치되어 있지 않아 실환경에서는 위 Import 확인 명령과 UI 실행으로 추가 검증해야 한다.
+수정본에서 Python 문법 검사, 18개 DAG 정적 계약 검사, 실제 FastAPI HTTP 요청/응답, MySQL 바인딩 모의 검사 및 JSON/CSV 변환을 포함한 13개 단위 테스트와 Compose YAML 구문 검사를 통과했다. 이 환경에는 Docker, Airflow 및 MySQL이 설치되어 있지 않아 실제 Scheduler·MySQL과의 통합 실행은 사용자의 Compose 환경에서 확인해야 한다.
 
 ## 9. 참고 문서
 

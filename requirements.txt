@@ -8,3 +8,9 @@ pandas>=2.2,<3
 # Airflow 메타데이터 DB 연결
 psycopg2-binary>=2.9,<3
 asyncpg>=0.30
+
+# 06: Airflow 3.2+의 paused DAG 확인 기능이 수정된 버전
+apache-airflow-providers-standard>=1.14.0,<2
+
+# 05~07: 업무용 MySQL Hook 및 SQL Operator
+apache-airflow-providers-mysql

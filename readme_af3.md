@@ -9,6 +9,9 @@
 
     # 해제
     docker compose down
+
+    # mysql 
+    docker run -d --name mysql-local -e MYSQL_ROOT_PASSWORD=1234 -p 3306:3306 -v mysql-data:/var/lib/mysql mysql:8.4
 ```
 
 - 접속

@@ -1,134 +1,193 @@
-"""합성 고객 데이터와 테스트 API 연계용 업무 로직. 실제 신용평가가 아니다."""
+"""합성 고객 데이터와 수업용 FastAPI 연계 업무 로직. 실제 신용평가용이 아니다."""
 # =============================================================================
-# 실습 방향성: 데이터 파이프라인에서 MySQL과 외부 HTTP 서비스를 연결하는 업무 로직을 분리한다.
+# 실습 방향성: MySQL과 외부 FastAPI 서비스를 연결하는 업무 로직을 DAG에서 분리한다.
 # 적용 예제: Operator·TaskFlow 07_api_server_used.
-# 업무 흐름: 합성 사용자 테이블 준비 → 대상 조회 → HTTP POST → JSON 검증 → 결과 UPDATE.
-# 실습 포인트: DB Connection, HTTP 요청과 응답, timeout, 데이터 검증, Parameter binding, 트랜잭션.
-# 합성 데이터와 모의 점수만 사용하며 실제 신용평가 또는 고객 의사결정은 수행하지 않는다.
+# 실행 흐름: 테이블 및 합성 데이터 준비 → 조회 → HTTP POST → 응답 검증 → MySQL UPDATE.
+# 확인 포인트: API 요청/응답 스키마, XCom, MySQL Hook, 파라미터 바인딩, 트랜잭션.
 # =============================================================================
-import json  # Python 데이터를 JSON으로 직렬화하거나 파일/응답의 JSON을 해석한다.
-import os  # 환경변수에서 공유 저장소 또는 외부 API 주소를 가져온다.
-# 표준 라이브러리로 HTTP 요청 객체를 구성하고 실제 요청을 보내기 위한 함수를 가져온다.
-from urllib.request import Request, urlopen
 
-# 1. 수업용 API 주소와 합성 데이터
-# 외부 서비스 주소를 환경변수로 설정하며 Compose 내부 서비스명과 포트를 기본값으로 사용한다.
+# 1. 모듈 가져오기 및 환경 설정
+import json  # Python 리스트와 딕셔너리를 JSON으로 변환하고 응답 JSON을 해석한다.
+import os  # 환경변수에서 API 주소를 읽는다.
+from urllib.error import HTTPError  # 서버가 반환한 HTTP 오류 본문을 확인한다.
+from urllib.request import Request, urlopen  # HTTP 요청 구성 및 전송을 위한 표준 라이브러리.
+
+# Compose 내부에서 API 서버의 서비스명과 컨테이너 포트를 사용한다.
 API_URL = os.environ.get("COURSE_API_URL", "http://ai-api-server:8000/predict")
-# 합성 사용자 테이블 생성 SQL이다. 실제 신용평가 정보를 포함하지 않는다.
-# user_id=합성 고객 고유 ID, feature_value=임의 입력, demo_score=모의 API 결과(NULL 허용), updated_at=변경 시각 자동 갱신.
+MYSQL_CONN_ID = "mysql_default"  # Airflow에 등록한 MySQL Connection ID.
+
+# 2. 합성 고객 테이블 정의 및 테스트 데이터 생성
+# 이전 demo_users 테이블과 스키마가 충돌하지 않도록 별도 테이블을 사용한다.
 CREATE_USERS = """
-CREATE TABLE IF NOT EXISTS demo_users (
-    user_id INT PRIMARY KEY,
-    feature_value INT NOT NULL,
-    demo_score INT NULL,
+CREATE TABLE IF NOT EXISTS demo_credit_users (
+    user_id VARCHAR(50) PRIMARY KEY,
+    income INT NOT NULL,
+    loan_amt INT NOT NULL,
+    credit_score INT NULL,
+    grade VARCHAR(1) NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
 """
-DUMMY_USERS = [(1001, 15), (1002, 35), (1003, 80)]  # 각 튜플은 합성 사용자 ID와 테스트 feature 값이다. 실제 개인 정보가 아니다.
+
+# API 요청 스키마: user_id는 문자열, income과 loan_amt는 정수.
+# 모든 값은 교육용 합성 데이터이며 실제 고객 자료가 아니다.
+DUMMY_USERS = [
+    ("demo-1001", 10000, 5000),
+    ("demo-1002", 35000, 10000),
+    ("demo-1003", 70000, 20000),
+]
 
 
-# 2. 더미 테이블 및 데이터 생성 (재실행 시 기존 행 유지)
-# 테스트 테이블과 합성 데이터 3건을 준비하는 함수.
 def create_dummy_data():
-    # MySQL Provider의 Hook을 함수 내부에서 가져온다. DB 연결은 이 업무 함수가 실행될 때 생성한다.
+    # Task 런타임에 MySQL Hook을 구성한다.
     from airflow.providers.mysql.hooks.mysql import MySqlHook
-    # Airflow Connection ID의 연결 설정을 사용하는 MySQL Hook을 구성한다.
-    hook = MySqlHook(mysql_conn_id="mysql_default")
-    hook.run(CREATE_USERS)  # Hook으로 CREATE TABLE SQL을 실행한다.
-    for user in DUMMY_USERS:  # 합성 사용자 튜플을 순회하며 각 행을 생성 또는 갱신한다.
-        # SQL과 parameters를 분리해 MySQL에 실행한다.
+
+    hook = MySqlHook(mysql_conn_id=MYSQL_CONN_ID)
+    hook.run(CREATE_USERS)  # 테이블이 없을 때 자동으로 생성한다.
+
+    for user_id, income, loan_amt in DUMMY_USERS:
+        # 같은 고객 ID가 존재하면 입력 데이터만 갱신한다.
+        # 기존 모의 결과는 다음 Load Task가 성공할 때까지 유지한다.
         hook.run(
-            # 합성 사용자 ID 및 feature 값 2개의 parameter placeholder를 지정한다.
-            "INSERT INTO demo_users (user_id, feature_value) VALUES (%s, %s) "
-            # 동일 user_id가 이미 있을 경우 새 행을 만들지 않고 feature 값을 업데이트한다.
-            "ON DUPLICATE KEY UPDATE feature_value=%s",
-            # INSERT용 ID/feature와 중복 행 UPDATE용 feature를 순서대로 바인딩한다.
-            parameters=(user[0], user[1], user[1]),
+            "INSERT INTO demo_credit_users (user_id, income, loan_amt) "
+            "VALUES (%s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE income=%s, loan_amt=%s",
+            parameters=(user_id, income, loan_amt, income, loan_amt),
         )
-    print("합성 고객 데이터 3건 준비")  # 실습 데이터 준비 완료를 로그에 기록한다.
+
+    print(f"합성 고객 데이터 {len(DUMMY_USERS)}건 준비")
 
 
-# 3. MySQL에서 테스트 대상 조회
-# MySQL에서 모의 API에 전달할 합성 사용자 리스트를 가져오는 함수.
+# 3. MySQL에서 API 호출 대상 조회
 def extract_user_data():
-    # MySQL Provider의 Hook을 함수 내부에서 가져온다. DB 연결은 이 업무 함수가 실행될 때 생성한다.
     from airflow.providers.mysql.hooks.mysql import MySqlHook
-    # Airflow Connection ID의 연결 설정을 사용하는 MySQL Hook을 구성한다.
-    hook = MySqlHook(mysql_conn_id="mysql_default")
-    # SELECT SQL을 실행하고 조회 결과 행들을 가져온다.
+
+    hook = MySqlHook(mysql_conn_id=MYSQL_CONN_ID)
+    # 교육용 고객 3건만 조회하며 정렬 순서를 고정한다.
     rows = hook.get_records(
-        "SELECT user_id, feature_value FROM demo_users "  # 테스트 사용자 테이블에서 API에 필요한 두 컬럼을 읽는다.
-        "WHERE user_id IN (1001, 1002, 1003) ORDER BY user_id"  # 실습용 세 ID로 범위를 제한하고 순서를 고정한다.
+        "SELECT user_id, income, loan_amt FROM demo_credit_users "
+        "WHERE user_id IN (%s, %s, %s) ORDER BY user_id",
+        parameters=tuple(user[0] for user in DUMMY_USERS),
     )
-    # 조회 결과 튜플을 JSON 직렬화 가능한 사용자 딕셔너리 리스트로 변환한다.
-    users = [{"user_id": int(uid), "feature_value": int(feature)} for uid, feature in rows]
-    print(f"조회: {len(users)}건")  # 응답/요청 대상을 확인하기 위해 건수만 로그에 남긴다.
-    return users  # 합성 사용자 리스트를 반환하여 다음 API Task에 전달한다.
+
+    # FastAPI의 List[ReqData]에 맞는 딕셔너리 리스트로 변환한다.
+    users = [
+        {"user_id": str(uid), "income": int(income), "loan_amt": int(loan_amt)}
+        for uid, income, loan_amt in rows
+    ]
+
+    print(f"조회: {len(users)}건")
+    return users  # 반환값은 다음 Task의 입력(XCom)이 된다.
 
 
-# 4. HTTP POST로 외부 예측 서비스 호출 및 응답 검증
-# 사용자 리스트를 HTTP POST로 전송하고 모의 API 응답을 검사하는 함수. 테스트에서 URL을 재정의할 수 있다.
+# 4. FastAPI 호출 및 JSON 응답 검증
 def call_demo_api(users, url=None):
-    if not users:  # 빈 입력이면 API를 호출하지 않아도 되는지 검사한다.
-        return []  # 빈 응답 리스트를 반환하여 외부 API 호출을 생략한다.
-    # 요청 스키마에 맞게 users를 JSON 문자열로 직렬화한 후 UTF-8 바이트로 변환한다.
-    payload = json.dumps({"users": users}).encode("utf-8")
-    # HTTP 요청 메서드, 주소, 본문 및 헤더를 지정한 Request 객체를 구성한다. 아직 전송하지 않는다.
-    request = Request(
-        # 함수 인자로 URL을 받았다면 사용하고, 그렇지 않으면 환경변수의 기본 URL을 사용한다. JSON 바이트를 본문으로 지정한다.
-        url or API_URL, data=payload,
-        # 요청 본문의 MIME 타입을 JSON으로 명시하고 HTTP 메서드를 POST로 설정한다.
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    # 요청을 실제 전송하고 소켓 작업의 timeout을 10초로 설정한다. 실패 시 예외가 Task에 전파된다.
-    with urlopen(request, timeout=10) as response:
-        data = json.load(response)  # HTTP 응답 본문의 JSON을 Python 데이터로 변환한다.
-    results = data["predictions"]  # 모의 API 응답 스키마에서 predictions 배열을 꺼낸다.
-    expected_ids = {u["user_id"] for u in users}  # 요청 데이터에서 예상 사용자 ID 집합을 생성한다.
-    actual_ids = {r["user_id"] for r in results}  # 응답 데이터의 실제 사용자 ID 집합을 생성한다.
-    # 응답 개수와 사용자 ID 집합이 요청과 일치하는지 확인한다. 다른 사람의 행 갱신을 방지한다.
-    if len(results) != len(users) or actual_ids != expected_ids:
-        raise ValueError("API 응답 고객 ID가 요청과 일치하지 않습니다.")  # 검증에 실패하면 후속 DB 적재가 진행되지 않도록 오류를 발생시킨다.
-    for result in results:  # 모의 응답의 모든 레코드를 순회하며 demo_score 값을 검증한다.
-        score = result["demo_score"]  # 응답에서 검증할 모의 숫자 값을 가져온다.
-        # bool을 포함한 다른 타입을 허용하지 않고 0~100 범위의 정수인지 검사한다.
-        if type(score) is not int or not 0 <= score <= 100:
-            raise ValueError("API 응답 demo_score는 0~100 정수여야 합니다.")  # 응답 데이터 규격을 위반했을 경우 오류를 일으킨다.
-    print(f"API 응답: {len(results)}건")  # 응답의 세부 입력이나 결과가 아니라 통과한 데이터 건수만 로그에 기록한다.
-    return results  # 검증된 모의 API 결과 리스트를 반환해 Load Task에 전달한다.
+    # 누락된 XCom은 빈 정상 데이터로 처리하지 않는다.
+    if not isinstance(users, list):
+        raise ValueError("API 입력은 고객 리스트여야 합니다.")
+    if not users:
+        return []
 
-
-# 5. 결과 MySQL 업데이트 (실제 사람에 대한 평가/결정에는 사용하지 않음)
-# 검증된 합성 사용자 응답을 MySQL 테이블에 갱신하는 함수.
-def load_user_results(results):
-    # MySQL Provider의 Hook을 함수 내부에서 가져온다. DB 연결은 이 업무 함수가 실행될 때 생성한다.
-    from airflow.providers.mysql.hooks.mysql import MySqlHook
-    if not results:  # 갱신할 행이 있는지 검사한다.
-        print("업데이트할 결과 없음")  # 업데이트할 행이 없음을 로그에 남긴다.
-        return  # 현재 함수에서 즉시 반환하여 해당 처리 흐름을 종료한다.
-    # Airflow Connection ID mysql_default의 설정을 이용해 MySQL DB-API 연결을 생성한다.
-    conn = MySqlHook(mysql_conn_id="mysql_default").get_conn()
-    # 이 블록에서 오류가 발생해도 정리 또는 예외 처리 코드가 실행될 수 있게 한다.
-    try:
-        cursor = conn.cursor()  # SQL 문 실행에 사용할 DB-API Cursor를 만든다.
-        # 이 블록에서 오류가 발생해도 정리 또는 예외 처리 코드가 실행될 수 있게 한다.
-        try:
-            # 여러 합성 사용자 결과에 동일한 UPDATE SQL을 적용한다.
-            cursor.executemany(
-                # 사용자 ID로 행을 선택하고 해당 모의 점수 컬럼을 갱신하는 SQL을 지정한다.
-                "UPDATE demo_users SET demo_score=%s WHERE user_id=%s",
-                # 각 결과의 점수·ID를 SQL placeholder 순서로 구성한 파라미터 리스트를 전달한다.
-                [(r["demo_score"], r["user_id"]) for r in results],
+    # 이전 Run의 XCom 또는 다른 API 규격이 전달되는 문제를 요청 전에 확인한다.
+    for user in users:
+        if (
+            not isinstance(user, dict)
+            or not isinstance(user.get("user_id"), str)
+            or type(user.get("income")) is not int
+            or type(user.get("loan_amt")) is not int
+        ):
+            raise ValueError(
+                "API 요청에는 문자열 user_id, 정수 income 및 loan_amt가 필요합니다. "
+                "기존 XCom을 재사용하지 말고 새 DAG Run을 실행하세요."
             )
-            conn.commit()  # 현재 트랜잭션의 정상적인 변경사항을 DB에 확정한다.
-        # DB 실행 또는 commit 중 예외가 발생하면 rollback 후 다시 오류로 보고한다.
+
+    # 서버의 predict(users: List[ReqData])는 최상위 JSON 배열을 받는다.
+    # {"users": users}로 감싸지 않고 리스트 자체를 JSON으로 직렬화한다.
+    payload = json.dumps(users).encode("utf-8")
+    request = Request(
+        url or API_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    # HTTP 오류, 연결 실패, timeout 등은 Task 실패로 전파되어 재시도할 수 있다.
+    try:
+        with urlopen(request, timeout=10) as response:
+            results = json.load(response)  # List[ResData]를 Python 리스트로 변환한다.
+    except HTTPError as exc:
+        # 이 예제는 합성 데이터 전용이다. FastAPI 검증 오류 내용을 Task 로그에 남긴다.
+        detail = exc.read().decode("utf-8", errors="replace")
+        print(f"API HTTP {exc.code}: {detail[:2000]}")
+        raise
+
+    # 서버 응답은 {"predictions": [...]}가 아니라 최상위 JSON 배열이다.
+    if not isinstance(results, list):
+        raise ValueError("API 응답은 결과 리스트여야 합니다.")
+
+    expected_ids = {user["user_id"] for user in users}
+    actual_ids = set()
+
+    for result in results:
+        if not isinstance(result, dict):
+            raise ValueError("API 응답 항목은 JSON 객체여야 합니다.")
+
+        user_id = result.get("user_id")
+        score = result.get("credit_score")
+        grade = result.get("grade")
+
+        # 요청한 고객에 대한 결과인지 확인하고 중복 응답을 검사한다.
+        if not isinstance(user_id, str) or user_id not in expected_ids or user_id in actual_ids:
+            raise ValueError("API 응답 고객 ID가 잘못되었거나 중복되었습니다.")
+        actual_ids.add(user_id)
+
+        # 서버가 반환하는 점수 및 등급의 데이터 규격을 확인한다.
+        if type(score) is not int or not 0 <= score <= 1000:
+            raise ValueError("credit_score는 0~1000 사이의 정수여야 합니다.")
+        if grade not in ("A", "B", "C"):
+            raise ValueError("grade는 A, B, C 중 하나여야 합니다.")
+
+    # 요청한 모든 고객의 응답이 존재하는지 확인한다.
+    if len(results) != len(users) or actual_ids != expected_ids:
+        raise ValueError("API 응답 고객 ID가 요청과 일치하지 않습니다.")
+
+    print(f"API 응답: {len(results)}건")
+    return results  # 검증된 리스트를 다음 Load Task로 전달한다.
+
+
+# 5. API 결과를 MySQL에 적재
+def load_user_results(results):
+    from airflow.providers.mysql.hooks.mysql import MySqlHook
+
+    if not isinstance(results, list):
+        raise ValueError("적재할 결과는 리스트여야 합니다.")
+    if not results:
+        print("업데이트할 결과 없음")
+        return
+
+    conn = MySqlHook(mysql_conn_id=MYSQL_CONN_ID).get_conn()
+
+    try:
+        cursor = conn.cursor()
+        try:
+            # SQL의 placeholder 순서: credit_score, grade, user_id.
+            # 사용자 ID를 기준으로 해당 행의 모의 점수와 등급을 수정한다.
+            sql = (
+                "UPDATE demo_credit_users "
+                "SET credit_score=%s, grade=%s WHERE user_id=%s"
+            )
+            values = [
+                (row["credit_score"], row["grade"], row["user_id"])
+                for row in results
+            ]
+            cursor.executemany(sql, values)  # 각 튜플은 3개 placeholder에 대응한다.
+            conn.commit()  # 모든 UPDATE를 하나의 트랜잭션으로 확정한다.
         except Exception:
-            conn.rollback()  # 아직 commit되지 않은 트랜잭션 변경사항을 취소한다.
-            raise  # 현재 예외를 다시 발생시킨다. Airflow가 Task 실패를 감지하고 Retry 설정에 따라 재시도할 수 있다.
-        # 정상 종료와 오류 발생 여부에 관계없이 정리 작업을 수행한다.
+            conn.rollback()  # 실패한 트랜잭션의 변경을 취소한다.
+            raise  # Airflow가 실패를 감지하고 설정에 따라 재시도한다.
         finally:
-            cursor.close()  # SQL Cursor가 사용한 DB 자원을 해제한다.
-    # 정상 종료와 오류 발생 여부에 관계없이 정리 작업을 수행한다.
+            cursor.close()  # SQL 실행 자원 반환.
     finally:
-        conn.close()  # DB 연결을 닫아 연결 자원을 반환한다.
-    print(f"테스트 결과 업데이트: {len(results)}건")  # commit이 성공한 모의 결과 처리 건수를 로그에 출력한다.
+        conn.close()  # DB 연결 자원 반환.
+
+    print(f"테스트 결과 업데이트: {len(results)}건")

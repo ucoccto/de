@@ -1,11 +1,11 @@
-"""TaskFlow | 합성 고객 데이터 및 테스트 예측 API 연계"""
+"""TaskFlow | 합성 고객 데이터 및 FastAPI 연계"""
 # =============================================================================
 # 실습 방향성 / 학습 목표
 # 작성 스타일: TaskFlow + Task SDK
-# 목표: MySQL의 합성 데이터를 조회하고 외부 HTTP/JSON 모의 예측 API를 호출한 후 결과를 DB에 반영하는 파이프라인을 익힌다.
+# 목표: MySQL의 합성 데이터를 조회하고 FastAPI의 모의 신용점수 API를 호출한 후 결과를 DB에 반영하는 파이프라인을 익힌다.
 # 핵심: TaskFlow: 함수 인자로 데이터 의존성을 표현하고, 반환 데이터가 없는 생성 작업에는 >>를 명시한다.
 # 실행 흐름: task_create_dummy_data → task_extract_data → task_api_service_data → task_load_users_data
-# 확인 포인트: demo_users의 가상 점수(15, 35, 80)를 확인한다. 실제 고객·신용평가·의사결정용 데이터는 사용하지 않는다.
+# 확인 포인트: demo_credit_users의 credit_score 및 grade를 확인한다. 서버는 난수를 사용하므로 결과는 매번 달라질 수 있다. 실제 고객 데이터는 사용하지 않는다.
 # 공통 원칙: DAG 파싱은 그래프를 구성하고, Task 런타임은 실제 업무를 실행한다.
 # 비교 학습: 동일 주제의 _operator 버전과 4~5번 코드를 비교한다.
 # =============================================================================
@@ -16,7 +16,7 @@ from datetime import timedelta
 import pendulum  # 시간대가 있는 날짜·시간 객체를 생성하여 DAG 시간대를 명시한다.
 # 공개 Task SDK에서 DAG 작성용 @dag와 TaskFlow의 @task 데코레이터를 가져온다.
 from airflow.sdk import dag, task
-# 합성 DB 준비·조회, 모의 HTTP API 호출, DB 갱신 함수를 가져온다.
+# demo_credit_users 준비·조회, FastAPI 호출, 점수 및 등급 갱신 공통 함수를 가져온다.
 from course_shared.api import create_dummy_data, extract_user_data, call_demo_api, load_user_results
 
 # 2. 전역변수 및 Task 공통 기본값
@@ -34,7 +34,7 @@ default_args = {
 # 아래 함수를 DAG 팩토리로 변환한다. 이 부분에서 DAG의 설정을 선언한다.
 @dag(
     dag_id="07_api_server_used_taskflow",  # Airflow UI 및 실행 API에서 DAG를 식별하는 고유 ID. 비교용으로 스타일 접미사를 붙인다.
-    description="합성 고객 데이터 및 테스트 예측 API 연계 (TaskFlow)",  # DAG 목적을 UI에서 파악할 수 있도록 설명 문자열을 설정한다.
+    description="합성 고객 데이터 및 FastAPI 연계 (TaskFlow)",  # DAG 목적을 UI에서 파악할 수 있도록 설명 문자열을 설정한다.
     default_args=default_args,  # 앞서 선언한 공통 인자를 DAG 내부 Task들에 적용한다.
     schedule="@daily",  # DAG 시간대 기준 일별 자동 실행 일정을 설정한다. 실제 실행 시각은 Timetable과 Scheduler에 따른다.
     # 시간대가 있는 스케줄 시작 기준점. Task가 반드시 이 시각에 실제 실행된다는 의미는 아니다.
@@ -49,25 +49,25 @@ def api_server_used():
     @task(task_id="task_create_dummy_data")
     # 테스트 DB 초기 데이터를 준비할 Task 함수를 정의한다.
     def create():
-        create_dummy_data()  # 공통 함수에서 테스트 테이블 생성과 합성 데이터 upsert를 수행한다. 반환 데이터가 없는 선행 작업이다.
+        create_dummy_data()  # 공통 함수에서 demo_credit_users 테이블 생성과 합성 데이터 upsert를 수행한다. 반환 데이터가 없는 선행 작업이다.
 
     # Python 함수를 TaskFlow Task로 변환하고 고유 task_id를 지정한다. 반환값 자동 로그 출력만 제한한다(반환 XCom은 사용할 수 있다).
     @task(task_id="task_extract_data", show_return_value_in_logs=False)
     # 추출 Task의 Python 업무 함수를 정의한다. 데코레이터 적용 후 호출하면 Task가 구성되고 본문은 런타임에 실행된다.
     def extract():
-        return extract_user_data()  # 공통 조회 함수가 반환한 합성 사용자 리스트를 Task 반환 XCom으로 전달한다.
+        return extract_user_data()  # user_id, income, loan_amt 리스트를 반환 XCom으로 전달한다.
 
     # Python 함수를 TaskFlow Task로 변환하고 고유 task_id를 지정한다. 반환값 자동 로그 출력만 제한한다(반환 XCom은 사용할 수 있다).
     @task(task_id="task_api_service_data", show_return_value_in_logs=False)
-    # 합성 사용자 리스트를 인자로 받을 모의 API 호출 Task 함수를 정의한다.
+    # 합성 사용자 리스트를 인자로 받을 FastAPI 호출 Task 함수를 정의한다.
     def predict(users):
-        return call_demo_api(users)  # 공통 HTTP POST 함수로 모의 API 호출 후 검증된 응답 리스트를 반환한다.
+        return call_demo_api(users)  # 공통 함수가 최상위 JSON 배열을 /predict에 POST하고 응답 배열을 검증한다.
 
     # Python 함수를 TaskFlow Task로 변환하고 고유 task_id를 지정한다. 반환값은 기본적으로 XCom으로 전달될 수 있다.
     @task(task_id="task_load_users_data")
     # 적재 Task의 함수 본문을 정의한다. 실제 DB I/O는 Task 실행 시 수행한다.
     def load(results):
-        load_user_results(results)  # 공통 MySQL 함수로 합성 사용자별 모의 응답값을 UPDATE한다.
+        load_user_results(results)  # 공통 MySQL 함수로 user_id별 credit_score 및 grade를 UPDATE한다.
 
     # 5. Task 생성 및 데이터 흐름 정의
     created = create()  # 초기 데이터 생성 Task를 DAG에 등록한다. 반환되는 참조는 의존성 연결에 사용된다.
