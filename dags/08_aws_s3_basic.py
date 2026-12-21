@@ -12,7 +12,7 @@
 """
 
 # 1. 모듈 가져오기
-from airflow.sdk import dag
+from airflow.sdk import dag, task
 
 from airflow.providers.amazon.aws.transfers.local_to_s3 import (
     LocalFilesystemToS3Operator,
@@ -117,13 +117,27 @@ def aws_s3_basic():
     )
 
     # 6-2. 업로드 결과 확인
-    task_check_s3 = PythonOperator(
-        task_id="check_s3",
-        python_callable=_check_s3,
-    )
+    # task_check_s3 = PythonOperator(
+    #     task_id="check_s3",
+    #     python_callable=_check_s3,
+    # )
+    @task
+    def check_s3():
+        hook = S3Hook(aws_conn_id=AWS_CONN_ID)
+
+        result = hook.check_for_key(
+            key=UPLOAD_FILE_NAME,
+            bucket_name=BUCKET_NAME,
+        )
+
+        if not result:
+            raise FileNotFoundError("S3 파일 업로드 실패")
+
+        print("S3 파일 업로드 확인 완료")
 
     # 7. 의존성 정의
-    task_upload_to_s3 >> task_check_s3
+    #task_upload_to_s3 >> task_check_s3
+    task_upload_to_s3 >> check_s3()
 
 
 # 8. DAG 객체 생성
