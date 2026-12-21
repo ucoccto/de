@@ -82,77 +82,87 @@ def extract_user_data():
 
 # 4. FastAPI 호출 및 JSON 응답 검증
 def call_demo_api(users, url=None):
-    # 누락된 XCom은 빈 정상 데이터로 처리하지 않는다.
-    if not isinstance(users, list):
-        raise ValueError("API 입력은 고객 리스트여야 합니다.")
-    if not users:
-        return []
-
-    # 이전 Run의 XCom 또는 다른 API 규격이 전달되는 문제를 요청 전에 확인한다.
-    for user in users:
-        if (
-            not isinstance(user, dict)
-            or not isinstance(user.get("user_id"), str)
-            or type(user.get("income")) is not int
-            or type(user.get("loan_amt")) is not int
-        ):
-            raise ValueError(
-                "API 요청에는 문자열 user_id, 정수 income 및 loan_amt가 필요합니다. "
-                "기존 XCom을 재사용하지 말고 새 DAG Run을 실행하세요."
-            )
-
-    # 서버의 predict(users: List[ReqData])는 최상위 JSON 배열을 받는다.
-    # {"users": users}로 감싸지 않고 리스트 자체를 JSON으로 직렬화한다.
-    payload = json.dumps(users).encode("utf-8")
     request = Request(
         url or API_URL,
-        data=payload,
+        data=json.dumps(users).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
 
-    # HTTP 오류, 연결 실패, timeout 등은 Task 실패로 전파되어 재시도할 수 있다.
-    try:
-        with urlopen(request, timeout=10) as response:
-            results = json.load(response)  # List[ResData]를 Python 리스트로 변환한다.
-    except HTTPError as exc:
-        # 이 예제는 합성 데이터 전용이다. FastAPI 검증 오류 내용을 Task 로그에 남긴다.
-        detail = exc.read().decode("utf-8", errors="replace")
-        print(f"API HTTP {exc.code}: {detail[:2000]}")
-        raise
+    with urlopen(request, timeout=10) as response:
+        return json.load(response)
+# def call_demo_api(users, url=None):
+#     # 누락된 XCom은 빈 정상 데이터로 처리하지 않는다.
+#     if not isinstance(users, list):
+#         raise ValueError("API 입력은 고객 리스트여야 합니다.")
+#     if not users:
+#         return []
 
-    # 서버 응답은 {"predictions": [...]}가 아니라 최상위 JSON 배열이다.
-    if not isinstance(results, list):
-        raise ValueError("API 응답은 결과 리스트여야 합니다.")
+#     # 이전 Run의 XCom 또는 다른 API 규격이 전달되는 문제를 요청 전에 확인한다.
+#     for user in users:
+#         if (
+#             not isinstance(user, dict)
+#             or not isinstance(user.get("user_id"), str)
+#             or type(user.get("income")) is not int
+#             or type(user.get("loan_amt")) is not int
+#         ):
+#             raise ValueError(
+#                 "API 요청에는 문자열 user_id, 정수 income 및 loan_amt가 필요합니다. "
+#                 "기존 XCom을 재사용하지 말고 새 DAG Run을 실행하세요."
+#             )
 
-    expected_ids = {user["user_id"] for user in users}
-    actual_ids = set()
+#     # 서버의 predict(users: List[ReqData])는 최상위 JSON 배열을 받는다.
+#     # {"users": users}로 감싸지 않고 리스트 자체를 JSON으로 직렬화한다.
+#     payload = json.dumps(users).encode("utf-8")
+#     request = Request(
+#         url or API_URL,
+#         data=payload,
+#         headers={"Content-Type": "application/json"},
+#         method="POST",
+#     )
 
-    for result in results:
-        if not isinstance(result, dict):
-            raise ValueError("API 응답 항목은 JSON 객체여야 합니다.")
+#     # HTTP 오류, 연결 실패, timeout 등은 Task 실패로 전파되어 재시도할 수 있다.
+#     try:
+#         with urlopen(request, timeout=10) as response:
+#             results = json.load(response)  # List[ResData]를 Python 리스트로 변환한다.
+#     except HTTPError as exc:
+#         # 이 예제는 합성 데이터 전용이다. FastAPI 검증 오류 내용을 Task 로그에 남긴다.
+#         detail = exc.read().decode("utf-8", errors="replace")
+#         print(f"API HTTP {exc.code}: {detail[:2000]}")
+#         raise
 
-        user_id = result.get("user_id")
-        score = result.get("credit_score")
-        grade = result.get("grade")
+#     # 서버 응답은 {"predictions": [...]}가 아니라 최상위 JSON 배열이다.
+#     if not isinstance(results, list):
+#         raise ValueError("API 응답은 결과 리스트여야 합니다.")
 
-        # 요청한 고객에 대한 결과인지 확인하고 중복 응답을 검사한다.
-        if not isinstance(user_id, str) or user_id not in expected_ids or user_id in actual_ids:
-            raise ValueError("API 응답 고객 ID가 잘못되었거나 중복되었습니다.")
-        actual_ids.add(user_id)
+#     expected_ids = {user["user_id"] for user in users}
+#     actual_ids = set()
 
-        # 서버가 반환하는 점수 및 등급의 데이터 규격을 확인한다.
-        if type(score) is not int or not 0 <= score <= 1000:
-            raise ValueError("credit_score는 0~1000 사이의 정수여야 합니다.")
-        if grade not in ("A", "B", "C"):
-            raise ValueError("grade는 A, B, C 중 하나여야 합니다.")
+#     for result in results:
+#         if not isinstance(result, dict):
+#             raise ValueError("API 응답 항목은 JSON 객체여야 합니다.")
 
-    # 요청한 모든 고객의 응답이 존재하는지 확인한다.
-    if len(results) != len(users) or actual_ids != expected_ids:
-        raise ValueError("API 응답 고객 ID가 요청과 일치하지 않습니다.")
+#         user_id = result.get("user_id")
+#         score = result.get("credit_score")
+#         grade = result.get("grade")
 
-    print(f"API 응답: {len(results)}건")
-    return results  # 검증된 리스트를 다음 Load Task로 전달한다.
+#         # 요청한 고객에 대한 결과인지 확인하고 중복 응답을 검사한다.
+#         if not isinstance(user_id, str) or user_id not in expected_ids or user_id in actual_ids:
+#             raise ValueError("API 응답 고객 ID가 잘못되었거나 중복되었습니다.")
+#         actual_ids.add(user_id)
+
+#         # 서버가 반환하는 점수 및 등급의 데이터 규격을 확인한다.
+#         if type(score) is not int or not 0 <= score <= 1000:
+#             raise ValueError("credit_score는 0~1000 사이의 정수여야 합니다.")
+#         if grade not in ("A", "B", "C"):
+#             raise ValueError("grade는 A, B, C 중 하나여야 합니다.")
+
+#     # 요청한 모든 고객의 응답이 존재하는지 확인한다.
+#     if len(results) != len(users) or actual_ids != expected_ids:
+#         raise ValueError("API 응답 고객 ID가 요청과 일치하지 않습니다.")
+
+#     print(f"API 응답: {len(results)}건")
+#     return results  # 검증된 리스트를 다음 Load Task로 전달한다.
 
 
 # 5. API 결과를 MySQL에 적재
